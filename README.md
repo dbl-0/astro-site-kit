@@ -119,7 +119,7 @@ The health count stays above zero while any message is undelivered. To see why, 
 npx wrangler d1 execute DB --remote --command "SELECT id, form, created_at, attempts, send_error FROM contact_submissions WHERE send_status != 'sent'"
 ```
 
-A row with fewer than 7 attempts is still being retried. Once the cause is fixed, this makes a row that gave up due again, and the cron sends it within 15 minutes:
+A row with fewer than 7 attempts is still being retried. Once the cause is fixed, this gives a row that gave up one more try, at the next cron tick:
 
 ```bash
 npx wrangler d1 execute DB --remote --command "UPDATE contact_submissions SET attempts = 1 WHERE send_status != 'sent' AND id = '<id>'"

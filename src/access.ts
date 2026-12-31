@@ -145,9 +145,9 @@ export function createAccessVerifier(team: string): VerifyAccess {
     if (!key) return null;
 
     const data = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-    const signature = base64UrlDecode(parts[2]);
     let valid: boolean;
     try {
+      const signature = base64UrlDecode(parts[2]);
       valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, signature as BufferSource, data);
     } catch {
       return null;

@@ -120,9 +120,78 @@ test('a delivered email that can never be stamped is repeated at most up to the 
   const { EMAIL, sent } = mailbox();
   const DB = asD1(db, (sql) => sql.includes("'sent'"));
   await sendOne({ DB, EMAIL }, site, await insertSubmission(DB, 'contact', input));
-  age(db, '20 days');
-  for (let tick = 0; tick < 10; tick++) await retryPending({ DB, EMAIL }, site);
+  for (const by of ['6 minutes', '1 hour', '5 hours', '19 hours', '2 days', '5 days', '10 days', '10 days']) {
+    age(db, by);
+    await retryPending({ DB, EMAIL }, site);
+  }
   assert.equal(sent.length, MAX_ATTEMPTS);
+});
+
+/** Rows as v0.1.0 or a stopped cron could leave them. */
+const addRow = (db: ReturnType<typeof freshDb>, id: string, by: string, status: string, attempts: number) =>
+  db.prepare(
+    `INSERT INTO contact_submissions (id, created_at, form, name, email, message, message_length, send_status, attempts)
+     VALUES (?, datetime('now', ?), 'contact', ?, 'a@b.co', 'm', 1, ?, ?)`,
+  ).run(id, `-${by}`, id, status, attempts);
+
+test('each retry is due at its age and not before', async () => {
+  const steps: [string, string][] = [
+    ['4 minutes', '6 minutes'], ['59 minutes', '61 minutes'], ['359 minutes', '361 minutes'],
+    ['1499 minutes', '1501 minutes'], ['4319 minutes', '4321 minutes'], ['11519 minutes', '11521 minutes'],
+  ];
+  for (const [i, [early, due]] of steps.entries()) {
+    const db = freshDb();
+    addRow(db, 'early', early, 'failed', i + 1);
+    addRow(db, 'due', due, 'failed', i + 1);
+    const { EMAIL, sent } = mailbox();
+    await retryPending({ DB: asD1(db), EMAIL }, site);
+    assert.deepEqual(sent.map((m) => m.subject), ['message from due'], due);
+  }
+});
+
+test('steps missed while the cron was down are skipped, oldest row first', async () => {
+  const db = freshDb();
+  addRow(db, 'four-days', '4 days', 'failed', 1);
+  addRow(db, 'gave-up', '30 days', 'failed', 3);
+  addRow(db, 'uncounted', '10 minutes', 'pending', 0);
+  const DB = asD1(db);
+  const tried: string[] = [];
+  const EMAIL = { send: async (m: { subject: string }) => { tried.push(m.subject.replace('message from ', '')); throw new Error('down'); } };
+  for (let tick = 0; tick < 5; tick++) await retryPending({ DB, EMAIL }, site);
+  assert.deepEqual(tried, ['gave-up', 'four-days', 'uncounted']);
+  const attempts = Object.fromEntries(db.prepare('SELECT id, attempts FROM contact_submissions').all().map((r) => [r.id, r.attempts]));
+  assert.deepEqual(attempts, { 'four-days': 6, 'gave-up': 7, uncounted: 2 });
+});
+
+test('a slow send that fails late does not undo a retry that delivered', async () => {
+  const db = freshDb();
+  const DB = asD1(db);
+  const { EMAIL, sent } = mailbox();
+  const row = await insertSubmission(DB, 'contact', input);
+  let fail = (_: Error) => {};
+  const hung = { send: () => new Promise<never>((_, reject) => { fail = reject; }) };
+  const inline = sendOne({ DB, EMAIL: hung }, site, row);
+  age(db, '6 minutes');
+  await retryPending({ DB, EMAIL }, site);
+  fail(new Error('timeout'));
+  await inline;
+  assert.equal(rows(db)[0].send_status, 'sent');
+  age(db, '1 hour');
+  await retryPending({ DB, EMAIL }, site);
+  assert.equal(sent.length, 1);
+});
+
+test('a row sent after the tick read it is not sent again', async () => {
+  const db = freshDb();
+  addRow(db, 'a', '1 hour', 'pending', 1);
+  const DB = asD1(db);
+  const { EMAIL, sent } = mailbox();
+  const racing = { prepare(sql: string) {
+    if (sql.includes('SET attempts')) db.exec(`UPDATE contact_submissions SET send_status = 'sent'`);
+    return DB.prepare(sql);
+  } };
+  assert.deepEqual(await retryPending({ DB: racing, EMAIL }, site), { retried: 0, stillFailed: 0 });
+  assert.equal(sent.length, 0);
 });
 
 test('one failed stamp is written again, so nothing is sent twice', async () => {

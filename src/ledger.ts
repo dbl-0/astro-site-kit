@@ -101,8 +101,8 @@ export interface SiteForms {
 const RETRY_AGES = ['5 minutes', '1 hour', '6 hours', '25 hours', '3 days', '8 days'];
 /** The first send plus the retries. After these the row stays for a person to handle. */
 export const MAX_ATTEMPTS = 1 + RETRY_AGES.length;
-/** The age a row needs, by attempts used. NULL past the last retry, which no row matches. */
-const RETRY_AGE_SQL = `CASE max(attempts, 1) ${RETRY_AGES.map((age, i) => `WHEN ${i + 1} THEN '-${age}'`).join(' ')} END`;
+/** How many of those ages a row has reached. */
+const STEPS_SQL = `(${RETRY_AGES.map((age) => `(created_at < datetime('now', '-${age}'))`).join(' + ')})`;
 const STAMP_TRIES = 3;
 const RETENTION = '-12 months';
 
@@ -150,7 +150,7 @@ export async function sendOne(env: LedgerEnv, site: SiteForms, row: SubmissionRo
         .prepare(
           `UPDATE contact_submissions
               SET send_status = 'failed', send_error = ?
-            WHERE id = ?`,
+            WHERE id = ? AND send_status != 'sent'`,
         )
         .bind(error.slice(0, 1000), row.id)
         .run();
@@ -186,12 +186,13 @@ export async function sendOne(env: LedgerEnv, site: SiteForms, row: SubmissionRo
 
 /**
  * Count an attempt before making it, so that a row whose result can't be
- * stamped still reaches the cap. False when another tick got there first.
+ * stamped still reaches the cap. Steps missed while the cron was down are
+ * skipped, not run back to back. False when another tick got there first.
  */
 async function claimAttempt(db: D1Like, row: RetryRow): Promise<boolean> {
   const { meta } = await db
     .prepare(
-      `UPDATE contact_submissions SET attempts = max(attempts, 1) + 1
+      `UPDATE contact_submissions SET attempts = 1 + ${STEPS_SQL}
         WHERE id = ? AND attempts = ? AND send_status IN ('pending', 'failed')`,
     )
     .bind(row.id, row.attempts)
@@ -210,7 +211,7 @@ export async function retryPending(
       `SELECT id, form, name, email, subject, message, attempts
          FROM contact_submissions
         WHERE send_status IN ('pending', 'failed')
-          AND created_at < datetime('now', ${RETRY_AGE_SQL})
+          AND max(attempts, 1) <= ${STEPS_SQL}
         ORDER BY created_at ASC
         LIMIT ?`,
     )
@@ -225,7 +226,7 @@ export async function retryPending(
       retried += 1;
       if (!(await sendOne(env, site, row)).ok) stillFailed += 1;
     } catch (err) {
-      // Not counted, so not sent: the next tick tries again.
+      // The attempt may not have been counted, so it is not made.
       console.error(`contact-ledger: row ${row.id} could not be claimed for a retry:`, err);
     }
   }
