@@ -51,6 +51,8 @@ function decodeJwtParts(token: string): { header: JwtHeader; payload: JwtPayload
   try {
     const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0]))) as JwtHeader;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1]))) as JwtPayload;
+    // `null` is valid JSON, and reading a claim off it would throw.
+    if (!header || !payload) return null;
     return { header, payload, parts };
   } catch {
     return null;
