@@ -62,6 +62,8 @@ test('bad input is a 400 that stores nothing', async () => {
     [{ ...good, email: 'nope' }, /valid email/],
     [{ ...good, email: 'a@b.co,c@d.co' }, /valid email/],
     [{ ...good, email: `${'a'.repeat(250)}@b.co` }, /valid email/],
+    ...['a@b..c', 'a@b.co.', 'a@.b.co', '.a@b.co', 'a.@b.co', 'a..b@c.co', 'a@-b.co', 'a@b-.co', 'a\0@b.co', 'a@b.co\u200b', 'a;b@c.co', '<a@b.co>', 'a"b@c.co']
+      .map((email): [Record<string, string>, RegExp] => [{ ...good, email }, /valid email/]),
     [{ ...good, name: 'n'.repeat(101) }, /name to 100 characters/],
     [{ ...good, message: 'm'.repeat(4001) }, /message to 4000 characters/],
   ];
@@ -71,6 +73,14 @@ test('bad input is a 400 that stores nothing', async () => {
     assert.match(r.error!, error);
   }
   assert.equal(t.count(), 0);
+});
+
+test('ordinary addresses pass', async () => {
+  for (const email of ['a@b.co', "o'neil+x@sub.example.co", 'first.last@xn--bcher-kva.example', 'a_b-c@x1.io']) {
+    const t = setup();
+    assert.equal((await call(post({ ...good, email }), t.env)).status, 200, email);
+    assert.equal(t.sent[0].replyTo, email);
+  }
 });
 
 test('a message at the limit passes even though CRLF makes it longer on the wire', async () => {

@@ -38,6 +38,10 @@ test('refuses every bad token', async () => {
   const user = { ...claims(), email: 'a@b.co' };
   const bad = [
     'nonsense', 'a.b.c',
+    // JSON that is not an object: null in the header, then in the payload.
+    'bnVsbA.bnVsbA.x', `${(await sign(user)).split('.')[0]}.bnVsbA.x`, `${(await sign(user)).split('.')[0]}.W10.x`,
+    // A signature that isn't base64.
+    (await sign(user)).replace(/[^.]+$/, '!!!'),
     await sign({ ...user, aud: 'other' }),
     await sign({ ...user, iss: 'https://evil.cloudflareaccess.com' }),
     await sign({ ...user, exp: now() - 1 }),

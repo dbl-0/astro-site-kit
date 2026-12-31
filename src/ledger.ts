@@ -1,7 +1,7 @@
 // The submission ledger: store a form submission in D1, send it on the
 // Cloudflare Email Sending binding, stamp the result on the row, and re-send
 // from a cron whatever did not go. The row is the record; the email is a
-// delivery of it. The failure mode is delay, never loss.
+// delivery of it. A row that uses every attempt stays, for a person to handle.
 
 /** The part of `D1Database` this module uses. */
 export interface D1Like {
@@ -62,6 +62,8 @@ export interface SubmissionRow extends Submission {
   form: string;
 }
 
+type RetryRow = SubmissionRow & { attempts: number };
+
 export interface MailContent {
   subject: string;
   heading: string;
@@ -91,12 +93,20 @@ export interface SiteForms {
   forms: Record<string, FormConfig>;
 }
 
-/** After this many failed sends the row stays `failed` for a person to handle. */
-export const MAX_ATTEMPTS = 3;
-/** Younger rows still belong to the request handler, so the cron leaves them alone. */
-const RETRY_MIN_AGE = '-5 minutes';
+/**
+ * How old a row must be for each retry. The first step leaves a new row to its
+ * request handler. The 25-hour and 8-day steps outlast Cloudflare's suppression
+ * of a bounced recipient: 24 hours for a soft bounce, 7 days for most hard ones.
+ */
+const RETRY_AGES = ['5 minutes', '1 hour', '6 hours', '25 hours', '3 days', '8 days'];
+/** The first send plus the retries. After these the row stays for a person to handle. */
+export const MAX_ATTEMPTS = 1 + RETRY_AGES.length;
+/** How many of those ages a row has reached. */
+const STEPS_SQL = `(${RETRY_AGES.map((age) => `(created_at < datetime('now', '-${age}'))`).join(' + ')})`;
+const STAMP_TRIES = 3;
 const RETENTION = '-12 months';
 
+/** Store a submission. Its first attempt is already counted, for the caller to send. */
 export async function insertSubmission(
   db: D1Like,
   form: string,
@@ -106,8 +116,8 @@ export async function insertSubmission(
   await db
     .prepare(
       `INSERT INTO contact_submissions
-         (id, form, name, email, subject, message, message_length)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (id, form, name, email, subject, message, message_length, attempts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
     )
     .bind(id, form, input.name, input.email, input.subject, input.message, input.message.length)
     .run();
@@ -116,7 +126,7 @@ export async function insertSubmission(
 
 export type SendOutcome = { ok: true; messageId: string } | { ok: false; error: string };
 
-/** Send one stored row and stamp the result. Never throws. */
+/** Send one stored row and stamp the result. The attempt must already be counted. Never throws. */
 export async function sendOne(env: LedgerEnv, site: SiteForms, row: SubmissionRow): Promise<SendOutcome> {
   // The send and each stamp are guarded separately: a D1 error on a stamp must
   // neither relabel a delivered email as failed nor escape to the caller, where
@@ -139,8 +149,8 @@ export async function sendOne(env: LedgerEnv, site: SiteForms, row: SubmissionRo
       await env.DB
         .prepare(
           `UPDATE contact_submissions
-              SET send_status = 'failed', send_error = ?, attempts = attempts + 1
-            WHERE id = ?`,
+              SET send_status = 'failed', send_error = ?
+            WHERE id = ? AND send_status != 'sent'`,
         )
         .bind(error.slice(0, 1000), row.id)
         .run();
@@ -150,23 +160,47 @@ export async function sendOne(env: LedgerEnv, site: SiteForms, row: SubmissionRo
     return { ok: false, error };
   }
 
-  try {
-    await env.DB
-      .prepare(
-        `UPDATE contact_submissions
-            SET send_status = 'sent', message_id = ?, sent_at = datetime('now'),
-                send_error = NULL, attempts = attempts + 1
-          WHERE id = ?`,
-      )
-      .bind(messageId, row.id)
-      .run();
-  } catch (stampErr) {
-    console.error(`contact-ledger: row ${row.id} was sent (messageId=${messageId}) but could not be stamped; the cron will send it again:`, stampErr);
+  // D1 does not retry writes itself, and a lost stamp means a duplicate email.
+  for (let tries = 1; ; tries++) {
+    try {
+      await env.DB
+        .prepare(
+          `UPDATE contact_submissions
+              SET send_status = 'sent', message_id = ?, sent_at = datetime('now'), send_error = NULL
+            WHERE id = ?`,
+        )
+        .bind(messageId, row.id)
+        .run();
+      break;
+    } catch (stampErr) {
+      if (tries < STAMP_TRIES) {
+        await new Promise((resolve) => setTimeout(resolve, 100 * tries));
+        continue;
+      }
+      console.error(`contact-ledger: row ${row.id} was sent (messageId=${messageId}) but could not be stamped; the cron may send it again:`, stampErr);
+      break;
+    }
   }
   return { ok: true, messageId };
 }
 
-/** Re-send `pending` and `failed` rows under the attempt cap, oldest first. */
+/**
+ * Count an attempt before making it, so that a row whose result can't be
+ * stamped still reaches the cap. Steps missed while the cron was down are
+ * skipped, not run back to back. False when another tick got there first.
+ */
+async function claimAttempt(db: D1Like, row: RetryRow): Promise<boolean> {
+  const { meta } = await db
+    .prepare(
+      `UPDATE contact_submissions SET attempts = 1 + ${STEPS_SQL}
+        WHERE id = ? AND attempts = ? AND send_status IN ('pending', 'failed')`,
+    )
+    .bind(row.id, row.attempts)
+    .run();
+  return meta.changes === 1;
+}
+
+/** Re-send the `pending` and `failed` rows that are due a retry, oldest first. */
 export async function retryPending(
   env: LedgerEnv,
   site: SiteForms,
@@ -174,22 +208,29 @@ export async function retryPending(
 ): Promise<{ retried: number; stillFailed: number }> {
   const { results } = await env.DB
     .prepare(
-      `SELECT id, form, name, email, subject, message
+      `SELECT id, form, name, email, subject, message, attempts
          FROM contact_submissions
         WHERE send_status IN ('pending', 'failed')
-          AND attempts < ?
-          AND created_at < datetime('now', ?)
+          AND max(attempts, 1) <= ${STEPS_SQL}
         ORDER BY created_at ASC
         LIMIT ?`,
     )
-    .bind(MAX_ATTEMPTS, RETRY_MIN_AGE, limit)
-    .all<SubmissionRow>();
+    .bind(limit)
+    .all<RetryRow>();
 
+  let retried = 0;
   let stillFailed = 0;
   for (const row of results) {
-    if (!(await sendOne(env, site, row)).ok) stillFailed += 1;
+    try {
+      if (!(await claimAttempt(env.DB, row))) continue;
+      retried += 1;
+      if (!(await sendOne(env, site, row)).ok) stillFailed += 1;
+    } catch (err) {
+      // The attempt may not have been counted, so it is not made.
+      console.error(`contact-ledger: row ${row.id} could not be claimed for a retry:`, err);
+    }
   }
-  return { retried: results.length, stillFailed };
+  return { retried, stillFailed };
 }
 
 /** Submissions are personal data: drop them after 12 months. */

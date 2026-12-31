@@ -14,9 +14,12 @@ const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 const MAX_TOKEN_LENGTH = 2048;
 /** The longest deliverable address. */
 const MAX_EMAIL_LENGTH = 254;
-// Deliberately loose: one @, a dot in the domain, nothing that could break out
-// of a Reply-To header. It catches typos, it is not RFC 5322.
-const EMAIL_RE = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
+// What a browser's type="email" accepts, plus a dot in the domain and no stray
+// dots before the @. The address becomes the Reply-To: one the mail service
+// refuses would sink every attempt to deliver the message.
+const ATOM = "[a-z0-9!#$%&'*+/=?^_`{|}~-]+";
+const DOMAIN_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+const EMAIL_RE = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${DOMAIN_LABEL}(?:\\.${DOMAIN_LABEL})+$`, 'i');
 
 const accepted = () => reply(200, { success: true });
 const rejected = (status: number, error: string) => reply(status, { success: false, error });

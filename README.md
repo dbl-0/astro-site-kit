@@ -2,14 +2,14 @@
 
 Contact forms, health checks and security headers for Astro sites on Cloudflare Workers.
 
-A submission is stored in D1 before it is emailed. A send that fails is retried from a cron, up to three attempts, and a message that never went stays in the database and the health count until the 12-month purge.
+A submission is stored in D1 before it is emailed. A send that fails is retried from a cron 5 minutes, 1 hour, 6 hours, 25 hours, 3 days and 8 days after the submission. A message that never went stays in the database and the health count until the 12-month purge.
 
 A site supplies its fields, sender, recipient and mail heading. The kit does the rest: size limits, validation, honeypot, Turnstile, storage, sending, retries, the purge, and a health endpoint that counts undelivered messages.
 
 ## Install
 
 ```bash
-npm install github:dbl-0/astro-site-kit#v0.1.0
+npm install github:dbl-0/astro-site-kit#v0.1.1
 ```
 
 It ships TypeScript source, which the Astro build compiles. Needs Astro 7 and `@astrojs/cloudflare` 14.
@@ -110,6 +110,24 @@ export default createWorker(server, site);
 | `vars.HEALTH_ACCESS_AUD` | The Access app's AUD tag. |
 | `vars.CONTACT_TO` | Optional. Overrides `recipient`. |
 | `TURNSTILE_SECRET_KEY` (a secret) | Verification is skipped while it is unset. |
+
+## Resend a message that gave up
+
+The health count stays above zero while any message is undelivered. To see why, run this in the site's repo:
+
+```bash
+npx wrangler d1 execute DB --remote --command "SELECT id, form, created_at, attempts, send_error FROM contact_submissions WHERE send_status != 'sent'"
+```
+
+A row with fewer than 7 attempts is still being retried. Once the cause is fixed, this gives a row that gave up one more try, at the next cron tick:
+
+```bash
+npx wrangler d1 execute DB --remote --command "UPDATE contact_submissions SET attempts = 1 WHERE send_status != 'sent' AND id = '<id>'"
+```
+
+`E_RECIPIENT_SUPPRESSED` means Cloudflare is blocking a recipient that bounced. It refuses the whole email when any one recipient is blocked, unless **Drop suppressed recipients** is on for the sending domain (Email Sending > the domain > Settings).
+
+A send whose result can't be recorded is repeated on the same schedule, so a database fault can deliver a message more than once, but never more than 7 times.
 
 ## Release
 
