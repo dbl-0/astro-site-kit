@@ -1,0 +1,5 @@
+{
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": { "types": ["node"], "lib": ["ES2024", "DOM", "DOM.Iterable"], "checkJs": true },
+  "include": ["src", "test"]
+}

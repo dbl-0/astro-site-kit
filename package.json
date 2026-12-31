@@ -1,0 +1,27 @@
+{
+  "name": "@dxj/astro-site-kit",
+  "version": "0.1.0",
+  "description": "Contact forms, health checks and security headers for Astro sites on Cloudflare Workers.",
+  "private": true,
+  "type": "module",
+  "repository": "github:dbl-0/astro-site-kit",
+  "files": ["src", "migrations"],
+  "exports": {
+    ".": { "types": "./src/index.d.ts", "default": "./src/index.js" },
+    "./access": "./src/access.ts",
+    "./contact": "./src/contact.ts",
+    "./health": "./src/health.ts",
+    "./ledger": "./src/ledger.ts",
+    "./worker": "./src/worker.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": { "astro": ">=7" },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "astro": "^7.5.3",
+    "typescript": "^5.9.3"
+  }
+}
